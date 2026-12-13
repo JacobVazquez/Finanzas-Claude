@@ -12,13 +12,16 @@ const CACHE_KEY = 'finanzas:market:v1';
 const MANUAL_KEY = 'finanzas:manual-prices:v1';
 const FRESH_MS = 60 * 1000; // no volver a pedir un ticker mas de 1 vez por minuto
 
+// Yahoo no permite llamadas directas desde el navegador (CORS), asi que se
+// consulta a traves de intermediarios publicos. Se prueban TODOS a la vez y
+// gana el primero que responda; asi un proxy caido o lento no frena la app.
+// (Para algo 100 % estable, lo ideal es una Cloud Function propia.)
 const ROUTES = [
-  url => url,
+  url => `https://allorigins.hexlet.app/raw?url=${encodeURIComponent(url)}`,
+  url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
   url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-  url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
+  url => url
 ];
-
-let preferredRoute = 0;
 
 export const TICKER_REGEX = /^[A-Z0-9][A-Z0-9.\-^=]{0,14}$/;
 
@@ -91,29 +94,38 @@ async function fetchWithTimeout(url, ms = 9000) {
   }
 }
 
-/** Descarga el JSON del grafico de Yahoo probando las rutas disponibles. */
+/** Descarga el JSON del grafico de Yahoo consultando todas las rutas en paralelo. */
 export async function fetchChartJSON(symbol, range = '1y') {
   const target = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=1d&includePrePost=false`;
-  let lastErr;
-  const order = [preferredRoute, ...ROUTES.map((_, i) => i).filter(i => i !== preferredRoute)];
-  for (const i of order) {
-    try {
-      const json = await fetchWithTimeout(ROUTES[i](target));
-      if (json?.chart?.error) {
-        // El simbolo no existe: no tiene caso probar otra ruta
-        const e = new Error(json.chart.error.description || 'Simbolo no encontrado');
-        e.code = 'NOT_FOUND';
-        throw e;
-      }
-      if (!json?.chart?.result?.[0]) throw new Error('Respuesta vacia');
-      preferredRoute = i;
-      return json;
-    } catch (err) {
-      if (err.code === 'NOT_FOUND') throw err;
-      lastErr = err;
+
+  const attempt = async route => {
+    const json = await fetchWithTimeout(route(target), 12000);
+    if (json?.chart?.error) {
+      // El simbolo no existe: es una respuesta valida, no una falla de red
+      const e = new Error(json.chart.error.description || 'Simbolo no encontrado');
+      e.code = 'NOT_FOUND';
+      throw e;
     }
-  }
-  throw lastErr || new Error('No se pudo obtener la cotizacion');
+    if (!json?.chart?.result?.[0]) throw new Error('Respuesta vacia');
+    return json;
+  };
+
+  // Gana la primera ruta que devuelve datos; "no existe" tambien corta la espera.
+  return new Promise((resolve, reject) => {
+    let pending = ROUTES.length;
+    let lastErr;
+    let done = false;
+    for (const route of ROUTES) {
+      attempt(route).then(json => {
+        if (!done) { done = true; resolve(json); }
+      }).catch(err => {
+        if (done) return;
+        if (err.code === 'NOT_FOUND') { done = true; reject(err); return; }
+        lastErr = err;
+        if (--pending === 0) { done = true; reject(lastErr || new Error('No se pudo obtener la cotizacion')); }
+      });
+    }
+  });
 }
 
 function isoDate(epochSeconds, gmtoffset = 0) {
