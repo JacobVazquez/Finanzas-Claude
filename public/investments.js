@@ -20,12 +20,16 @@ import {
 } from './market-data.js';
 
 const COLLECTION = 'stockTrades';
+const BROKERS = 'brokers';
+const NO_BROKER = '__none';
 const AUTO_REFRESH_MS = 60 * 1000;
 
 const state = {
   uid: null,
   trades: [],
   accounts: [],
+  brokers: [],
+  brokerFilter: '',   // '' = todos, NO_BROKER = sin broker, o el nombre del broker
   period: '1M',
   refreshing: false,
   lastRefresh: 0,
@@ -112,17 +116,36 @@ function normalizeTrade(t) {
     price: Number(t.price) || 0,
     fees: Number(t.fees) || 0,
     fxRate: Number(t.fxRate) || 1,
-    currency: t.currency || 'MXN'
+    currency: t.currency || 'MXN',
+    broker: String(t.broker || '').trim() || null
   };
 }
 
 async function loadData() {
-  const [trades, accounts] = await Promise.all([
+  const [trades, accounts, brokers] = await Promise.all([
     readDocs(state.uid, COLLECTION),
-    getAccounts(state.uid)
+    getAccounts(state.uid),
+    readDocs(state.uid, BROKERS).catch(() => [])
   ]);
   state.trades = trades.map(normalizeTrade);
   state.accounts = accounts;
+  state.brokers = brokers.filter(b => b && String(b.name || '').trim());
+}
+
+/** Brokers registrados + los que aparecen en operaciones (p. ej. tras importar un respaldo). */
+function brokerNames() {
+  const seen = new Map();
+  for (const b of state.brokers) seen.set(String(b.name).trim().toLowerCase(), String(b.name).trim());
+  for (const t of state.trades) if (t.broker && !seen.has(t.broker.toLowerCase())) seen.set(t.broker.toLowerCase(), t.broker);
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, 'es'));
+}
+
+/** Operaciones segun el filtro de broker elegido arriba. */
+function viewTrades() {
+  const f = state.brokerFilter;
+  if (!f) return state.trades;
+  if (f === NO_BROKER) return state.trades.filter(t => !t.broker);
+  return state.trades.filter(t => t.broker === f);
 }
 
 function tradeTotalMXN(t) {
@@ -132,7 +155,7 @@ function tradeTotalMXN(t) {
 
 function currentSnapshot() {
   const c = getCache();
-  return computeSnapshot(state.trades, c.quotes, c.fx, getManualPrices());
+  return computeSnapshot(viewTrades(), c.quotes, c.fx, getManualPrices());
 }
 
 /**
@@ -160,7 +183,7 @@ function renderSummary(snap) {
   if (!t.hasHoldings) {
     el.innerHTML = `
       <div class="card">
-        <p class="empty-state">${state.trades.length === 0
+        <p class="empty-state">${viewTrades().length === 0
           ? 'Aun no tienes inversiones. Registra tu primera compra en el formulario para ver tu portafolio, tus ganancias y si vas al alza o a la baja.'
           : 'No tienes posiciones abiertas.'}
         ${t.realizedMXN ? `<br><strong class="${tone(t.realizedMXN)}">Ganancia realizada: ${fmtSigned(t.realizedMXN)}</strong>` : ''}</p>
@@ -275,14 +298,14 @@ function renderPeriod() {
 
   const c = getCache();
   const open = currentSnapshot();
-  if (!open.totals.hasHoldings && state.trades.length === 0) {
+  if (!open.totals.hasHoldings && viewTrades().length === 0) {
     summaryEl.innerHTML = '<p class="empty-state">Registra una compra para ver como se mueve tu inversion.</p>';
     impactEl.innerHTML = '';
     destroyChart('line');
     return;
   }
 
-  const a = periodAnalysis(state.trades, c.quotes, c.fx, state.period);
+  const a = periodAnalysis(viewTrades(), c.quotes, c.fx, state.period);
   if (!a) {
     summaryEl.innerHTML = '<p class="empty-state">Sin historial de precios todavia. Pulsa “Actualizar precios” para descargarlo.</p>';
     impactEl.innerHTML = '';
@@ -326,7 +349,7 @@ function renderLineChart(a) {
   destroyChart('line');
   if (!canvas || !Chart) return;
   const c = getCache();
-  const series = valueSeries(state.trades, c.quotes, c.fx, a.startDate, a.endDate);
+  const series = valueSeries(viewTrades(), c.quotes, c.fx, a.startDate, a.endDate);
   if (series.length < 2) return;
 
   const up = series[series.length - 1].value - series[series.length - 1].cost >= 0;
@@ -382,13 +405,18 @@ function renderHistory() {
     el.innerHTML = '<p class="empty-state">No hay operaciones registradas.</p>';
     return;
   }
+  if (viewTrades().length === 0) {
+    el.innerHTML = '<p class="empty-state">No hay operaciones para este broker.</p>';
+    return;
+  }
   const accountMap = Object.fromEntries(state.accounts.map(a => [a.id, a.name]));
-  const rows = sortTrades(state.trades).reverse();
+  const rows = sortTrades(viewTrades()).reverse();
+  const names = brokerNames();
   el.innerHTML = `
     <div class="table-responsive">
       <table class="data-table inv-table">
         <thead><tr><th>Fecha</th><th>Operacion</th><th>Activo</th><th class="text-right">Acciones</th>
-          <th class="text-right">Precio</th><th class="text-right">Total (MXN)</th><th>Cuenta</th><th></th></tr></thead>
+          <th class="text-right">Precio</th><th class="text-right">Total (MXN)</th><th>Broker</th><th>Cuenta</th><th></th></tr></thead>
         <tbody>
           ${rows.map(t => `
             <tr>
@@ -398,6 +426,12 @@ function renderHistory() {
               <td class="text-right font-mono">${fmtShares(t.shares)}</td>
               <td class="text-right font-mono">${fmtNative(t.price, t.currency)}${t.currency !== 'MXN' ? `<br><span class="text-muted inv-small">TC ${t.fxRate.toFixed(4)}</span>` : ''}${t.fees ? `<br><span class="text-muted inv-small">com. ${fmtNative(t.fees, t.currency)}</span>` : ''}</td>
               <td class="text-right font-mono">${fmt(tradeTotalMXN(t))}</td>
+              <td>
+                <select class="inv-acc-select" data-inv-broker="${esc(t.id)}" aria-label="Broker de la operacion">
+                  <option value="">Sin broker</option>
+                  ${names.map(n => `<option value="${esc(n)}" ${n === t.broker ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+                </select>
+              </td>
               <td>
                 <select class="inv-acc-select" data-inv-assign="${esc(t.id)}" aria-label="Cuenta de la operacion">
                   <option value="">Sin cuenta</option>
@@ -430,6 +464,7 @@ function renderAll() {
   renderHistory();
   renderStatus();
   renderAccountSelect();
+  renderBrokerUI();
 }
 
 // ------------------------------------------------------------
@@ -461,6 +496,130 @@ export async function refreshPrices({ force = false, silent = false } = {}) {
 // ------------------------------------------------------------
 // Formulario
 // ------------------------------------------------------------
+
+function renderBrokerUI() {
+  const names = brokerNames();
+  const opt = (v, label, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${esc(label)}</option>`;
+
+  // Selector del formulario (conserva lo elegido)
+  const form = $('inv-broker');
+  if (form) {
+    const prev = form.value;
+    form.innerHTML = opt('', 'Sin broker', false) + names.map(n => opt(n, n, false)).join('') + opt('__new', '+ Agregar broker nuevo...', false);
+    form.value = names.includes(prev) ? prev : '';
+  }
+
+  // Filtro del portafolio (solo aparece si hay algo que filtrar)
+  const filter = $('inv-broker-filter');
+  const anyWithout = state.trades.some(t => !t.broker);
+  if (state.brokerFilter && state.brokerFilter !== NO_BROKER && !names.includes(state.brokerFilter)) state.brokerFilter = '';
+  if (state.brokerFilter === NO_BROKER && !(anyWithout && names.length)) state.brokerFilter = '';
+  if (filter) {
+    filter.style.display = names.length ? '' : 'none';
+    filter.innerHTML = opt('', 'Todos los brokers', false) + names.map(n => opt(n, n, false)).join('') +
+      (anyWithout && names.length ? opt(NO_BROKER, 'Sin broker', false) : '');
+    filter.value = state.brokerFilter;
+  }
+
+  // Lista para administrar
+  const list = $('inv-brokers-list');
+  if (list) {
+    list.innerHTML = names.length === 0
+      ? '<span class="text-muted inv-small">Aun no has agregado brokers.</span>'
+      : names.map(n => {
+          const count = state.trades.filter(t => t.broker === n).length;
+          return `<span class="inv-broker-chip"><strong>${esc(n)}</strong><span class="text-muted inv-small">${count} op.</span>
+            <button type="button" title="Renombrar" aria-label="Renombrar ${esc(n)}" data-inv-action="broker-rename" data-name="${esc(n)}">✎</button>
+            <button type="button" title="Eliminar" aria-label="Eliminar ${esc(n)}" data-inv-action="broker-delete" data-name="${esc(n)}">✕</button></span>`;
+        }).join('');
+  }
+}
+
+function cleanBrokerName(raw) {
+  const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!name) throw new Error('Escribe el nombre del broker.');
+  if (name.length > 40) throw new Error('El nombre del broker es muy largo (maximo 40 caracteres).');
+  return name;
+}
+
+/** Agrega un broker a tu lista (si ya existe con otra capitalizacion, devuelve el existente). */
+async function addBroker(raw) {
+  const name = cleanBrokerName(raw);
+  const existing = brokerNames().find(n => n.toLowerCase() === name.toLowerCase());
+  if (existing) return existing;
+  await createDoc(state.uid, BROKERS, { name });
+  await loadData();
+  renderAll();
+  return name;
+}
+
+async function renameBroker(oldName) {
+  const input = prompt(`Nuevo nombre para "${oldName}":`, oldName);
+  if (input === null) return;
+  try {
+    const name = cleanBrokerName(input);
+    if (name === oldName) return;
+    if (brokerNames().some(n => n.toLowerCase() === name.toLowerCase() && n.toLowerCase() !== oldName.toLowerCase())) {
+      throw new Error(`Ya tienes un broker llamado "${name}".`);
+    }
+    const listed = state.brokers.filter(b => String(b.name).trim() === oldName);
+    if (listed.length) await Promise.all(listed.map(b => updateDocById(state.uid, BROKERS, b.id, { name })));
+    else await createDoc(state.uid, BROKERS, { name });
+    await Promise.all(state.trades.filter(t => t.broker === oldName).map(t => updateDocById(state.uid, COLLECTION, t.id, { broker: name })));
+    if (state.brokerFilter === oldName) state.brokerFilter = name;
+    showToast(`Broker renombrado a "${name}"`, 'success');
+    await loadData();
+    renderAll();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function deleteBroker(name) {
+  const used = state.trades.filter(t => t.broker === name);
+  const msg = used.length
+    ? `¿Eliminar el broker "${name}"?\n\nSus ${used.length} operacion(es) NO se borran: solo se quedan sin broker.`
+    : `¿Eliminar el broker "${name}"?`;
+  if (!confirm(msg)) return;
+  try {
+    await Promise.all(used.map(t => updateDocById(state.uid, COLLECTION, t.id, { broker: null })));
+    await Promise.all(state.brokers.filter(b => String(b.name).trim() === name).map(b => deleteDocById(state.uid, BROKERS, b.id)));
+    if (state.brokerFilter === name) state.brokerFilter = '';
+    showToast(`Broker "${name}" eliminado`, 'success');
+    await loadData();
+    renderAll();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function changeTradeBroker(tradeId, broker) {
+  const trade = state.trades.find(t => t.id === tradeId);
+  if (!trade || (trade.broker || '') === broker) return;
+  try {
+    await updateDocById(state.uid, COLLECTION, tradeId, { broker: broker || null });
+    showToast(broker ? `Operacion asignada a ${broker}` : 'Broker quitado de la operacion', 'success');
+    await loadData();
+    renderAll();
+  } catch (err) {
+    showToast(err.message, 'error');
+    renderHistory();
+  }
+}
+
+async function onFormBrokerChange() {
+  const sel = $('inv-broker');
+  if (sel.value !== '__new') return;
+  const input = prompt('Nombre del broker (por ejemplo GBM+, Actinver, Interactive Brokers):');
+  if (input === null || !input.trim()) { sel.value = ''; return; }
+  try {
+    const name = await addBroker(input);
+    $('inv-broker').value = name;
+  } catch (err) {
+    showToast(err.message, 'error');
+    sel.value = '';
+  }
+}
 
 function renderAccountSelect() {
   const sel = $('inv-account');
@@ -630,6 +789,7 @@ async function submitTrade(e) {
   const fxRate = currency === 'MXN' ? 1 : parseFloat($('inv-fx').value);
   const date = $('inv-date').value;
   const accountId = $('inv-account').value || null;
+  const broker = $('inv-broker').value && $('inv-broker').value !== '__new' ? $('inv-broker').value : null;
 
   try {
     if (!TICKER_REGEX.test(ticker)) throw new Error('Captura un ticker valido (ej. AAPL, VOO, WALMEX.MX).');
@@ -645,7 +805,7 @@ async function submitTrade(e) {
       throw new Error(`${ticker} ya esta registrado en ${known.currency}. Usa la misma moneda.`);
     }
     const cachedName = getCache().quotes[ticker]?.name;
-    const trade = { ticker, name: cachedName || known?.name || ticker, side, date, shares, price, fees, currency, fxRate, accountId, tradeKey: generateId() };
+    const trade = { ticker, name: cachedName || known?.name || ticker, side, date, shares, price, fees, currency, fxRate, accountId, broker, tradeKey: generateId() };
 
     const problem = validateTrades([...state.trades, trade]);
     if (problem) throw new Error(problem);
@@ -673,6 +833,8 @@ async function submitTrade(e) {
     e.target.reset();
     $('inv-date').value = todayISO();
     $('inv-side').value = side;
+    renderBrokerUI();
+    $('inv-broker').value = broker || '';   // te quedas con el mismo broker para la siguiente captura
     $('inv-ticker-hint').textContent = '';
     $('inv-price-hint').textContent = '';
     $('inv-fx-hint').textContent = '';
@@ -846,12 +1008,31 @@ export async function setupInvestmentsSection(uid) {
     if (invAction === 'delete') deleteTrade(id);
     else if (invAction === 'trade') prefillTrade(ticker);
     else if (invAction === 'manual') promptManualPrice(ticker);
+    else if (invAction === 'broker-add') {
+      const input = $('inv-broker-new');
+      addBroker(input.value).then(() => { input.value = ''; showToast('Broker agregado', 'success'); }).catch(err => showToast(err.message, 'error'));
+    }
+    else if (invAction === 'broker-rename') renameBroker(btn.dataset.name);
+    else if (invAction === 'broker-delete') deleteBroker(btn.dataset.name);
   });
 
   // Cambiar la cuenta de una operacion desde el historial
   section.addEventListener('change', e => {
     const sel = e.target.closest('[data-inv-assign]');
-    if (sel) assignAccount(sel.dataset.invAssign, sel.value);
+    if (sel) { assignAccount(sel.dataset.invAssign, sel.value); return; }
+    const bsel = e.target.closest('[data-inv-broker]');
+    if (bsel) { changeTradeBroker(bsel.dataset.invBroker, bsel.value); return; }
+    if (e.target.id === 'inv-broker') onFormBrokerChange();
+  });
+  // Ver el portafolio completo o solo el de un broker (esta lista vive en el encabezado)
+  $('inv-broker-filter').addEventListener('change', e => {
+    state.brokerFilter = e.target.value;
+    renderAll();
+  });
+  $('inv-broker-new').addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    section.querySelector('[data-inv-action="broker-add"]').click();
   });
 
   // Actualizar al entrar a la seccion si los precios estan viejos

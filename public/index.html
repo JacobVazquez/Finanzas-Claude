@@ -671,6 +671,7 @@
       <div class="section-header inv-header">
         <h2>Inversiones</h2>
         <div class="inv-header-actions">
+          <select id="inv-broker-filter" class="inv-acc-select" style="display:none" aria-label="Ver portafolio por broker"></select>
           <span id="inv-updated" class="text-muted inv-small">Precios: sin actualizar</span>
           <button id="inv-refresh-btn" class="btn btn-outline btn-sm" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -756,11 +757,27 @@
               <select id="inv-account"></select>
               <small class="inv-hint">Si eliges una cuenta, la compra se descuenta de su saldo (y la venta se abona).</small>
             </div>
+            <div class="form-group">
+              <label for="inv-broker">Broker (opcional)</label>
+              <select id="inv-broker"></select>
+              <small class="inv-hint">Plataforma donde hiciste la operacion. Puedes agregar mas con la opcion de la lista.</small>
+            </div>
             <div class="inv-form-submit">
               <p id="inv-total-preview" class="inv-total-preview"></p>
               <button type="submit" class="btn btn-primary">Registrar operacion</button>
             </div>
           </form>
+        </div>
+
+      <!-- Brokers -->
+      <div class="card">
+          <h3 class="card-title">Mis brokers</h3>
+          <p class="text-muted inv-small">Registra las plataformas donde inviertes (por ejemplo GBM+, Actinver, Interactive Brokers) para saber en cual esta cada operacion y ver tu portafolio por broker.</p>
+          <div id="inv-brokers-list" class="inv-broker-list"></div>
+          <div class="inv-broker-add">
+            <input type="text" id="inv-broker-new" maxlength="40" placeholder="Nombre del broker" aria-label="Nombre del nuevo broker" />
+            <button type="button" class="btn btn-primary btn-sm" data-inv-action="broker-add">Agregar broker</button>
+          </div>
         </div>
 
       <!-- Historial -->

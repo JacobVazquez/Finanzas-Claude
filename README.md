@@ -192,3 +192,4 @@ Abre `http://localhost:5000` en tu navegador.
 
 MIT — Úsala, modifícala y compártela libremente.
 - Si olvidaste ligar una operacion a una cuenta, en el historial de Inversiones la columna Cuenta es un selector: puedes ligarla, cambiarla o quitarla despues, y el saldo de la cuenta se ajusta.
+- Brokers: en Inversiones hay una tarjeta "Mis brokers" para registrar las plataformas que usas (agregar, renombrar, eliminar). Cada operacion puede llevar su broker (en el formulario o despues desde el historial) y el encabezado trae un filtro para ver saldo, portafolio, analisis e historial de un solo broker. Se guarda en la coleccion `brokers` y el nombre va en cada operacion (`broker`), asi que sobrevive al respaldo JSON.
