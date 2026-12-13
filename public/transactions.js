@@ -11,7 +11,9 @@ export const TRANSACTION_TYPES = {
   transfer_out: 'Transferencia salida',
   transfer_in: 'Transferencia entrada',
   debt_payment: 'Pago de deuda',
-  goal_contribution: 'Aportacion a meta'
+  goal_contribution: 'Aportacion a meta',
+  investment_buy: 'Compra de inversion',
+  investment_sell: 'Venta de inversion'
 };
 
 /**
@@ -189,6 +191,13 @@ export async function deleteTransaction(uid, id) {
     return;
   }
 
+  // Una compra/venta de inversion va ligada a su operacion en el portafolio:
+  // al eliminar el movimiento tambien se elimina la operacion.
+  if (t.tradeKey) {
+    const trades = await readDocs(uid, 'stockTrades');
+    await Promise.all(trades.filter(tr => tr.tradeKey === t.tradeKey).map(tr => deleteDocById(uid, 'stockTrades', tr.id)));
+  }
+
   // Revert debt payment
   if (t.type === 'debt_payment' && t.debtId) {
     const { updateDocById: ud } = await import('./firestore.js');
@@ -258,7 +267,7 @@ export async function renderTransactionsList(uid, filters = {}) {
         </thead>
         <tbody>
           ${transactions.map(t => {
-            const isPositive = ['income', 'transfer_in'].includes(t.type);
+            const isPositive = ['income', 'transfer_in', 'investment_sell'].includes(t.type);
             const isNeutral = ['transfer_out', 'transfer_in'].includes(t.type);
             const catLabel = t.categoryId ? (categoryMap[t.categoryId] || '-') :
                              t.incomeTypeId ? (incomeTypeMap[t.incomeTypeId] || '-') : '-';

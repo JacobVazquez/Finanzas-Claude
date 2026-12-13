@@ -1,0 +1,706 @@
+// investments.js - Modulo de Inversiones: portafolio tipo bróker.
+//
+// Colecciones de Firestore (bajo users/{uid}/):
+//   stockTrades  - cada compra/venta de una accion o ETF
+//   transactions - (opcional) un movimiento 'investment_buy' / 'investment_sell'
+//                  que descuenta/abona la cuenta elegida; se enlaza con tradeKey.
+//
+// Los precios y montos de las operaciones se guardan como numeros normales en
+// la moneda de cotizacion (no en centavos), porque los precios de acciones
+// necesitan mas decimales. Los movimientos de cuenta si van en centavos MXN,
+// como el resto de la app.
+
+import { createDoc, readDocs, deleteDocById } from './firestore.js';
+import { formatMXN, formatDate, showToast, validateAmount, validateDate, todayISO, notifyDataChanged, generateId } from './utils.js';
+import { getAccounts } from './accounts.js';
+import { computeSnapshot, validateTrades, periodAnalysis, valueSeries, sortTrades, PERIODS } from './portfolio.js';
+import {
+  getCache, getManualPrices, setManualPrice, getQuote, getFx, refreshAll,
+  normalizeTicker, TICKER_REGEX, guessCurrency
+} from './market-data.js';
+
+const COLLECTION = 'stockTrades';
+const AUTO_REFRESH_MS = 60 * 1000;
+
+const state = {
+  uid: null,
+  trades: [],
+  accounts: [],
+  period: '1M',
+  refreshing: false,
+  lastRefresh: 0,
+  timer: null,
+  lookupToken: 0,
+  charts: {}
+};
+
+// ------------------------------------------------------------
+// Formato
+// ------------------------------------------------------------
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const fmt = v => formatMXN(Math.round(v * 100));
+const fmtSigned = v => `${v > 0 ? '+' : v < 0 ? '-' : ''}${formatMXN(Math.abs(Math.round(v * 100)))}`;
+const pctFmt = new Intl.NumberFormat('es-MX', { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: 'exceptZero' });
+const fmtPct = v => (v == null || Number.isNaN(v) ? '—' : pctFmt.format(v));
+
+function fmtNative(v, currency) {
+  try {
+    return new Intl.NumberFormat('es-MX', {
+      style: 'currency', currency: currency || 'MXN',
+      minimumFractionDigits: 2, maximumFractionDigits: Math.abs(v) < 1 ? 4 : 2
+    }).format(v);
+  } catch {
+    return `${v.toFixed(2)} ${currency || ''}`;
+  }
+}
+
+/** YYYY-MM-DD -> DD/MM/AAAA (compacto para tablas) */
+function shortDate(iso) {
+  const [y, m, d] = String(iso || '').split('-');
+  return y && m && d ? `${d}/${m}/${y}` : '';
+}
+
+function fmtShares(n) {
+  return new Intl.NumberFormat('es-MX', { maximumFractionDigits: 8 }).format(n);
+}
+
+function tone(v) {
+  return v > 0 ? 'text-success' : v < 0 ? 'text-danger' : 'text-muted';
+}
+
+const SIGNAL = {
+  up: { icon: '▲', short: 'Al alza', long: 'Vamos al alza', badge: 'badge-success' },
+  down: { icon: '▼', short: 'A la baja', long: 'Vamos a la baja', badge: 'badge-danger' },
+  flat: { icon: '■', short: 'Sin cambio', long: 'Sin cambio', badge: 'badge-default' }
+};
+
+function signalBadge(sig) {
+  const s = SIGNAL[sig] || SIGNAL.flat;
+  return `<span class="badge ${s.badge}">${s.icon} ${s.short}</span>`;
+}
+
+function relTime(ms) {
+  if (!ms) return 'sin actualizar';
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 45) return 'hace unos segundos';
+  const m = Math.round(s / 60);
+  if (m < 60) return `hace ${m} min`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `hace ${h} h`;
+  return `hace ${Math.round(h / 24)} d`;
+}
+
+const $ = id => document.getElementById(id);
+
+// ------------------------------------------------------------
+// Datos
+// ------------------------------------------------------------
+
+function normalizeTrade(t) {
+  return {
+    ...t,
+    ticker: String(t.ticker || '').toUpperCase(),
+    side: t.side === 'sell' ? 'sell' : 'buy',
+    shares: Number(t.shares) || 0,
+    price: Number(t.price) || 0,
+    fees: Number(t.fees) || 0,
+    fxRate: Number(t.fxRate) || 1,
+    currency: t.currency || 'MXN'
+  };
+}
+
+async function loadData() {
+  const [trades, accounts] = await Promise.all([
+    readDocs(state.uid, COLLECTION),
+    getAccounts(state.uid)
+  ]);
+  state.trades = trades.map(normalizeTrade);
+  state.accounts = accounts;
+}
+
+function tradeTotalMXN(t) {
+  const gross = t.price * t.shares;
+  return (t.side === 'buy' ? gross + t.fees : gross - t.fees) * t.fxRate;
+}
+
+function currentSnapshot() {
+  const c = getCache();
+  return computeSnapshot(state.trades, c.quotes, c.fx, getManualPrices());
+}
+
+/**
+ * Resumen para el dashboard. Usa solo cotizaciones guardadas (sin red),
+ * para que el dashboard cargue rapido.
+ * @returns {Promise<{valueMXN:number, investedMXN:number, unrealizedMXN:number, unrealizedPct:number, signal:string}|null>}
+ */
+export async function getPortfolioSummary(uid) {
+  const trades = (await readDocs(uid, COLLECTION)).map(normalizeTrade);
+  if (trades.length === 0) return null;
+  const c = getCache();
+  const { totals } = computeSnapshot(trades, c.quotes, c.fx, getManualPrices());
+  return totals.hasHoldings ? totals : null;
+}
+
+// ------------------------------------------------------------
+// Render: resumen
+// ------------------------------------------------------------
+
+function renderSummary(snap) {
+  const el = $('inv-summary');
+  if (!el) return;
+  const t = snap.totals;
+
+  if (!t.hasHoldings) {
+    el.innerHTML = `
+      <div class="card">
+        <p class="empty-state">${state.trades.length === 0
+          ? 'Aun no tienes inversiones. Registra tu primera compra en el formulario para ver tu portafolio, tus ganancias y si vas al alza o a la baja.'
+          : 'No tienes posiciones abiertas.'}
+        ${t.realizedMXN ? `<br><strong class="${tone(t.realizedMXN)}">Ganancia realizada: ${fmtSigned(t.realizedMXN)}</strong>` : ''}</p>
+      </div>`;
+    return;
+  }
+
+  const s = SIGNAL[t.signal];
+  const sentence = t.signal === 'flat'
+    ? 'Tu portafolio esta igual que tu inversion inicial.'
+    : `${s.long}: ${fmtSigned(t.unrealizedMXN)} (${fmtPct(t.unrealizedPct)}) frente a tu inversion inicial de ${fmt(t.investedMXN)}.`;
+
+  const stale = snap.holdings.some(h => h.priceSource !== 'market');
+
+  el.innerHTML = `
+    <div class="inv-hero inv-hero-${t.signal}">
+      <div class="inv-hero-main">
+        <span class="inv-hero-label">Saldo actual de inversiones</span>
+        <span class="inv-hero-value">${fmt(t.valueMXN)}</span>
+        <span class="inv-hero-signal ${tone(t.unrealizedMXN)}">${s.icon} ${esc(sentence)}</span>
+        ${stale ? '<span class="inv-hero-note">Hay posiciones sin cotizacion en vivo: se valuan con el ultimo precio conocido.</span>' : ''}
+      </div>
+      <div class="inv-hero-side">
+        <span class="inv-hero-label">Hoy</span>
+        <span class="inv-hero-day ${tone(t.dayChangeMXN)}">${fmtSigned(t.dayChangeMXN)}</span>
+        <span class="${tone(t.dayChangeMXN)}">${fmtPct(t.dayChangePct)}</span>
+      </div>
+    </div>
+    <div class="kpi-grid inv-kpis">
+      <div class="kpi-card kpi-worth"><div class="kpi-icon">🏦</div><div class="kpi-info">
+        <span class="kpi-label">Inversion inicial</span><span class="kpi-value">${fmt(t.investedMXN)}</span></div></div>
+      <div class="kpi-card ${t.unrealizedMXN >= 0 ? 'kpi-positive' : 'kpi-negative'}"><div class="kpi-icon">${t.unrealizedMXN >= 0 ? '📈' : '📉'}</div><div class="kpi-info">
+        <span class="kpi-label">Ganancia / perdida</span><span class="kpi-value ${tone(t.unrealizedMXN)}">${fmtSigned(t.unrealizedMXN)}</span>
+        <span class="kpi-sub ${tone(t.unrealizedMXN)}">${fmtPct(t.unrealizedPct)}</span></div></div>
+      <div class="kpi-card ${t.realizedMXN >= 0 ? 'kpi-positive' : 'kpi-negative'}"><div class="kpi-icon">💵</div><div class="kpi-info">
+        <span class="kpi-label">Ganancia realizada</span><span class="kpi-value ${tone(t.realizedMXN)}">${fmtSigned(t.realizedMXN)}</span>
+        <span class="kpi-sub">De ventas ya hechas</span></div></div>
+      <div class="kpi-card ${t.totalReturnMXN >= 0 ? 'kpi-positive' : 'kpi-negative'}"><div class="kpi-icon">🧮</div><div class="kpi-info">
+        <span class="kpi-label">Rendimiento total</span><span class="kpi-value ${tone(t.totalReturnMXN)}">${fmtSigned(t.totalReturnMXN)}</span>
+        <span class="kpi-sub">Realizada + no realizada</span></div></div>
+    </div>`;
+}
+
+// ------------------------------------------------------------
+// Render: portafolio
+// ------------------------------------------------------------
+
+function renderHoldings(snap) {
+  const el = $('inv-holdings');
+  if (!el) return;
+  if (!snap.totals.hasHoldings) {
+    el.innerHTML = '<p class="empty-state">No hay posiciones abiertas.</p>';
+    return;
+  }
+  el.innerHTML = `
+    <div class="table-responsive">
+      <table class="data-table inv-table">
+        <thead><tr>
+          <th>Activo</th><th class="text-right">Acciones</th><th class="text-right">Costo prom.</th>
+          <th class="text-right">Precio</th><th class="text-right">Valor (MXN)</th>
+          <th class="text-right">Ganancia / perdida</th><th>Tendencia</th><th></th>
+        </tr></thead>
+        <tbody>
+          ${snap.holdings.map(h => `
+            <tr>
+              <td><strong>${esc(h.ticker)}</strong><br><span class="text-muted inv-small">${esc(h.name)}</span></td>
+              <td class="text-right font-mono">${fmtShares(h.shares)}</td>
+              <td class="text-right font-mono">${fmtNative(h.avgCostNative, h.currency)}</td>
+              <td class="text-right font-mono">${fmtNative(h.price, h.currency)}<br>
+                <span class="inv-small ${tone(h.dayChangePct)}">${fmtPct(h.dayChangePct)} hoy</span>
+                ${h.priceSource !== 'market' ? `<br><span class="badge badge-warning" title="No se pudo obtener cotizacion en vivo">${h.priceSource === 'manual' ? 'precio manual' : 'sin cotizacion'}</span>` : ''}
+              </td>
+              <td class="text-right font-mono">${fmt(h.valueMXN)}<br><span class="text-muted inv-small">${(h.weight * 100).toFixed(1)}% del portafolio</span></td>
+              <td class="text-right font-mono ${tone(h.unrealizedMXN)}">${fmtSigned(h.unrealizedMXN)}<br><span class="inv-small">${fmtPct(h.unrealizedPct)}</span></td>
+              <td>${signalBadge(h.signal)}</td>
+              <td class="inv-actions">
+                <button class="btn btn-sm btn-outline" data-inv-action="trade" data-ticker="${esc(h.ticker)}">Operar</button>
+                <button class="btn btn-sm btn-outline" data-inv-action="manual" data-ticker="${esc(h.ticker)}" title="Capturar precio manualmente">✎</button>
+              </td>
+            </tr>`).join('')}
+        </tbody>
+        <tfoot><tr>
+          <td colspan="4"><strong>Total</strong></td>
+          <td class="text-right font-mono"><strong>${fmt(snap.totals.valueMXN)}</strong></td>
+          <td class="text-right font-mono ${tone(snap.totals.unrealizedMXN)}"><strong>${fmtSigned(snap.totals.unrealizedMXN)}</strong><br><span class="inv-small">${fmtPct(snap.totals.unrealizedPct)}</span></td>
+          <td>${signalBadge(snap.totals.signal)}</td><td></td>
+        </tr></tfoot>
+      </table>
+    </div>`;
+}
+
+// ------------------------------------------------------------
+// Render: analisis por periodo + graficas
+// ------------------------------------------------------------
+
+function destroyChart(id) {
+  if (state.charts[id]) { state.charts[id].destroy(); delete state.charts[id]; }
+}
+
+function renderPeriodButtons() {
+  const el = $('inv-period-btns');
+  if (!el) return;
+  el.innerHTML = PERIODS.map(p =>
+    `<button class="dashboard-filter-btn ${p.key === state.period ? 'active' : ''}" data-inv-period="${p.key}">${p.label}</button>`).join('');
+}
+
+function renderPeriod() {
+  const summaryEl = $('inv-period-summary');
+  const impactEl = $('inv-impact');
+  if (!summaryEl || !impactEl) return;
+  renderPeriodButtons();
+
+  const c = getCache();
+  const open = currentSnapshot();
+  if (!open.totals.hasHoldings && state.trades.length === 0) {
+    summaryEl.innerHTML = '<p class="empty-state">Registra una compra para ver como se mueve tu inversion.</p>';
+    impactEl.innerHTML = '';
+    destroyChart('line');
+    return;
+  }
+
+  const a = periodAnalysis(state.trades, c.quotes, c.fx, state.period);
+  if (!a) {
+    summaryEl.innerHTML = '<p class="empty-state">Sin historial de precios todavia. Pulsa “Actualizar precios” para descargarlo.</p>';
+    impactEl.innerHTML = '';
+    destroyChart('line');
+    return;
+  }
+
+  const s = SIGNAL[a.signal];
+  const verb = a.impactMXN > 0 ? 'subio' : a.impactMXN < 0 ? 'bajo' : 'no cambio';
+  const label = PERIODS.find(p => p.key === state.period)?.label || '';
+  summaryEl.innerHTML = `
+    <div class="inv-period-box inv-hero-${a.signal}">
+      <span class="inv-period-title">${s.icon} ${s.long} en ${esc(label)}</span>
+      <span>Del ${esc(formatDate(a.startDate))} al ${esc(formatDate(a.endDate))}, el movimiento del mercado hizo que tu inversion
+        <strong class="${tone(a.impactMXN)}">${verb} ${a.impactMXN === 0 ? '' : fmtSigned(a.impactMXN)}${a.impactPct != null ? ` (${fmtPct(a.impactPct)})` : ''}</strong>.</span>
+      <span class="text-muted inv-small">Valor al inicio: ${fmt(a.valueStart)} · Valor al cierre: ${fmt(a.valueEnd)}. El efecto incluye precio y tipo de cambio. Lo que compraste o vendiste dentro del periodo mueve el valor del portafolio, pero no cuenta como ganancia ni perdida.</span>
+    </div>`;
+
+  impactEl.innerHTML = a.rows.length === 0 ? '' : `
+    <div class="table-responsive">
+      <table class="data-table inv-table">
+        <thead><tr><th>Activo</th><th class="text-right">Cambio del precio</th><th class="text-right">Efecto en tu inversion</th><th>Tendencia</th></tr></thead>
+        <tbody>
+          ${a.rows.map(r => `
+            <tr>
+              <td><strong>${esc(r.ticker)}</strong></td>
+              <td class="text-right font-mono ${tone(r.priceChangePct)}">${fmtPct(r.priceChangePct)}</td>
+              <td class="text-right font-mono ${tone(r.effectMXN)}">${fmtSigned(r.effectMXN)}</td>
+              <td>${signalBadge(r.signal)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+
+  renderLineChart(a);
+}
+
+function renderLineChart(a) {
+  const canvas = $('inv-chart-line');
+  const Chart = window.Chart;
+  destroyChart('line');
+  if (!canvas || !Chart) return;
+  const c = getCache();
+  const series = valueSeries(state.trades, c.quotes, c.fx, a.startDate, a.endDate);
+  if (series.length < 2) return;
+
+  const up = series[series.length - 1].value - series[series.length - 1].cost >= 0;
+  const color = up ? '#10B981' : '#EF4444';
+  state.charts.line = new Chart(canvas.getContext('2d'), {
+    type: 'line',
+    data: {
+      labels: series.map(p => p.d.slice(5).replace('-', '/')),
+      datasets: [
+        { label: 'Valor del portafolio', data: series.map(p => Math.round(p.value * 100) / 100), borderColor: color, backgroundColor: up ? 'rgba(16,185,129,0.10)' : 'rgba(239,68,68,0.10)', fill: true, tension: 0.25, pointRadius: 0, borderWidth: 2 },
+        { label: 'Inversion inicial (costo)', data: series.map(p => Math.round(p.cost * 100) / 100), borderColor: '#94A3B8', borderDash: [6, 4], stepped: true, pointRadius: 0, borderWidth: 1.5, fill: false }
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${fmt(ctx.parsed.y)}` } } },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8 } },
+        y: { beginAtZero: false, ticks: { callback: v => fmt(v) } }
+      }
+    }
+  });
+}
+
+function renderAllocation(snap) {
+  const canvas = $('inv-chart-alloc');
+  const Chart = window.Chart;
+  destroyChart('alloc');
+  if (!canvas || !Chart || !snap.totals.hasHoldings) return;
+  const palette = ['#6366F1', '#8B5CF6', '#EC4899', '#F59E0B', '#10B981', '#3B82F6', '#14B8A6', '#F97316', '#84CC16', '#EF4444'];
+  state.charts.alloc = new Chart(canvas.getContext('2d'), {
+    type: 'doughnut',
+    data: {
+      labels: snap.holdings.map(h => h.ticker),
+      datasets: [{ data: snap.holdings.map(h => Math.round(h.valueMXN * 100) / 100), backgroundColor: snap.holdings.map((_, i) => palette[i % palette.length]) }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { position: 'bottom' }, tooltip: { callbacks: { label: ctx => `${ctx.label}: ${fmt(ctx.parsed)}` } } }
+    }
+  });
+}
+
+// ------------------------------------------------------------
+// Render: historial
+// ------------------------------------------------------------
+
+function renderHistory() {
+  const el = $('inv-history');
+  if (!el) return;
+  if (state.trades.length === 0) {
+    el.innerHTML = '<p class="empty-state">No hay operaciones registradas.</p>';
+    return;
+  }
+  const accountMap = Object.fromEntries(state.accounts.map(a => [a.id, a.name]));
+  const rows = sortTrades(state.trades).reverse();
+  el.innerHTML = `
+    <div class="table-responsive">
+      <table class="data-table inv-table">
+        <thead><tr><th>Fecha</th><th>Operacion</th><th>Activo</th><th class="text-right">Acciones</th>
+          <th class="text-right">Precio</th><th class="text-right">Total (MXN)</th><th>Cuenta</th><th></th></tr></thead>
+        <tbody>
+          ${rows.map(t => `
+            <tr>
+              <td class="inv-nowrap">${esc(shortDate(t.date))}</td>
+              <td><span class="badge ${t.side === 'buy' ? 'badge-info' : 'badge-warning'}">${t.side === 'buy' ? 'Compra' : 'Venta'}</span></td>
+              <td><strong>${esc(t.ticker)}</strong></td>
+              <td class="text-right font-mono">${fmtShares(t.shares)}</td>
+              <td class="text-right font-mono">${fmtNative(t.price, t.currency)}${t.currency !== 'MXN' ? `<br><span class="text-muted inv-small">TC ${t.fxRate.toFixed(4)}</span>` : ''}${t.fees ? `<br><span class="text-muted inv-small">com. ${fmtNative(t.fees, t.currency)}</span>` : ''}</td>
+              <td class="text-right font-mono">${fmt(tradeTotalMXN(t))}</td>
+              <td class="text-muted">${esc(accountMap[t.accountId] || (t.accountId ? '-' : 'Sin cuenta'))}</td>
+              <td><button class="btn btn-sm btn-danger" data-inv-action="delete" data-id="${esc(t.id)}">Eliminar</button></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderStatus() {
+  const el = $('inv-updated');
+  if (!el) return;
+  const updated = getCache().updatedAt;
+  el.textContent = state.refreshing ? 'Actualizando precios…' : `Precios: ${relTime(updated)}`;
+  const btn = $('inv-refresh-btn');
+  if (btn) btn.disabled = state.refreshing;
+}
+
+function renderAll() {
+  const snap = currentSnapshot();
+  renderSummary(snap);
+  renderHoldings(snap);
+  renderAllocation(snap);
+  renderPeriod();
+  renderHistory();
+  renderStatus();
+  renderAccountSelect();
+}
+
+// ------------------------------------------------------------
+// Precios
+// ------------------------------------------------------------
+
+export async function refreshPrices({ force = false, silent = false } = {}) {
+  if (state.refreshing || !state.uid) return;
+  const tickers = [...new Set(state.trades.map(t => t.ticker))];
+  if (tickers.length === 0) return;
+  const currencies = [...new Set(state.trades.map(t => t.currency))];
+
+  state.refreshing = true;
+  renderStatus();
+  try {
+    const { failed } = await refreshAll(tickers, currencies, { force });
+    state.lastRefresh = Date.now();
+    renderAll();
+    document.dispatchEvent(new CustomEvent('finanzas:quotes-updated'));
+    if (failed.length && !silent) {
+      showToast(`No se pudo actualizar: ${failed.join(', ')}. Se usa el ultimo precio guardado; puedes capturar uno manual con ✎.`, 'error');
+    }
+  } finally {
+    state.refreshing = false;
+    renderStatus();
+  }
+}
+
+// ------------------------------------------------------------
+// Formulario
+// ------------------------------------------------------------
+
+function renderAccountSelect() {
+  const sel = $('inv-account');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">Sin descontar de una cuenta</option>' +
+    state.accounts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
+  if (state.accounts.some(a => a.id === prev)) sel.value = prev;
+}
+
+function updateFxVisibility() {
+  const cur = $('inv-currency').value;
+  const group = $('inv-fx-group');
+  if (group) group.style.display = cur === 'MXN' ? 'none' : '';
+  const fx = $('inv-fx');
+  if (cur === 'MXN') { fx.value = '1'; return; }
+  const cached = getCache().fx[cur]?.rate;
+  if (cached && (!fx.value || fx.value === '1')) fx.value = String(Math.round(cached * 10000) / 10000);
+}
+
+function updateTotalPreview() {
+  const el = $('inv-total-preview');
+  if (!el) return;
+  const shares = parseFloat($('inv-shares').value);
+  const price = parseFloat($('inv-price').value);
+  const fees = parseFloat($('inv-fees').value) || 0;
+  const fx = parseFloat($('inv-fx').value) || 1;
+  if (!(shares > 0) || !(price > 0)) { el.textContent = ''; return; }
+  const side = $('inv-side').value;
+  const total = (side === 'buy' ? shares * price + fees : shares * price - fees) * fx;
+  el.textContent = `Total estimado: ${fmt(total)}${$('inv-currency').value !== 'MXN' ? ` (${fmtNative(total / fx, $('inv-currency').value)})` : ''}`;
+}
+
+async function lookupTicker() {
+  const input = $('inv-ticker');
+  const ticker = normalizeTicker(input.value);
+  input.value = ticker;
+  const hint = $('inv-ticker-hint');
+  if (!ticker) { hint.textContent = ''; return; }
+  if (!TICKER_REGEX.test(ticker)) { hint.textContent = 'Ticker invalido.'; return; }
+
+  const currencySel = $('inv-currency');
+  currencySel.value = guessCurrency(ticker);
+  updateFxVisibility();
+
+  const token = ++state.lookupToken;
+  hint.textContent = 'Consultando precio…';
+  try {
+    const q = await getQuote(ticker);
+    if (token !== state.lookupToken) return;
+    currencySel.value = q.currency;
+    if (![...currencySel.options].some(o => o.value === q.currency)) {
+      currencySel.add(new Option(q.currency, q.currency));
+      currencySel.value = q.currency;
+    }
+    $('inv-fx').value = '';
+    try { await getFx(q.currency); } catch { /* se usa el TC capturado */ }
+    updateFxVisibility();
+    hint.innerHTML = `${esc(q.name)} · precio actual <strong>${esc(fmtNative(q.price, q.currency))}</strong> <a href="#" id="inv-use-price">usar este precio</a>`;
+    if (!$('inv-price').value) $('inv-price').value = String(Math.round(q.price * 10000) / 10000);
+    updateTotalPreview();
+    const link = $('inv-use-price');
+    if (link) link.addEventListener('click', e => { e.preventDefault(); $('inv-price').value = String(Math.round(q.price * 10000) / 10000); updateTotalPreview(); });
+  } catch (err) {
+    if (token !== state.lookupToken) return;
+    hint.textContent = err.code === 'NOT_FOUND'
+      ? 'No encontre ese ticker. Para la BMV agrega .MX (ej. WALMEX.MX).'
+      : 'No pude consultar el precio ahora. Captura la moneda y el precio manualmente.';
+  }
+}
+
+async function submitTrade(e) {
+  e.preventDefault();
+  const btn = e.target.querySelector('button[type="submit"]');
+  const ticker = normalizeTicker($('inv-ticker').value);
+  const side = $('inv-side').value === 'sell' ? 'sell' : 'buy';
+  const currency = $('inv-currency').value;
+  const shares = parseFloat($('inv-shares').value);
+  const price = parseFloat($('inv-price').value);
+  const fees = parseFloat($('inv-fees').value) || 0;
+  const fxRate = currency === 'MXN' ? 1 : parseFloat($('inv-fx').value);
+  const date = $('inv-date').value;
+  const accountId = $('inv-account').value || null;
+
+  try {
+    if (!TICKER_REGEX.test(ticker)) throw new Error('Captura un ticker valido (ej. AAPL, VOO, WALMEX.MX).');
+    if (!validateAmount(shares)) throw new Error('La cantidad de acciones debe ser mayor a 0.');
+    if (!validateAmount(price)) throw new Error('El precio debe ser mayor a 0.');
+    if (fees < 0) throw new Error('La comision no puede ser negativa.');
+    if (!validateDate(date)) throw new Error('Fecha invalida.');
+    if (date > todayISO()) throw new Error('La fecha no puede ser futura.');
+    if (!(fxRate > 0)) throw new Error('Captura el tipo de cambio (MXN por 1 ' + currency + ').');
+
+    const known = state.trades.find(t => t.ticker === ticker);
+    if (known && known.currency !== currency) {
+      throw new Error(`${ticker} ya esta registrado en ${known.currency}. Usa la misma moneda.`);
+    }
+    const cachedName = getCache().quotes[ticker]?.name;
+    const trade = { ticker, name: cachedName || known?.name || ticker, side, date, shares, price, fees, currency, fxRate, accountId, tradeKey: generateId() };
+
+    const problem = validateTrades([...state.trades, trade]);
+    if (problem) throw new Error(problem);
+
+    btn.disabled = true;
+    const tradeId = await createDoc(state.uid, COLLECTION, trade);
+    if (accountId) {
+      try {
+        const total = tradeTotalMXN(trade);
+        await createDoc(state.uid, 'transactions', {
+          type: side === 'buy' ? 'investment_buy' : 'investment_sell',
+          accountId,
+          amount: Math.round(total * 100),
+          date,
+          description: `${side === 'buy' ? 'Compra' : 'Venta'} ${fmtShares(shares)} ${ticker} @ ${fmtNative(price, currency)}`,
+          tradeKey: trade.tradeKey
+        });
+      } catch (err) {
+        await deleteDocById(state.uid, COLLECTION, tradeId).catch(() => {});
+        throw err;
+      }
+    }
+
+    showToast(`${side === 'buy' ? 'Compra' : 'Venta'} de ${ticker} registrada`, 'success');
+    e.target.reset();
+    $('inv-date').value = todayISO();
+    $('inv-side').value = side;
+    $('inv-ticker-hint').textContent = '';
+    $('inv-total-preview').textContent = '';
+    updateFxVisibility();
+
+    await loadData();
+    renderAll();
+    notifyDataChanged();
+    refreshPrices({ silent: true });
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteTrade(id) {
+  const trade = state.trades.find(t => t.id === id);
+  if (!trade) return;
+  const problem = validateTrades(state.trades.filter(t => t.id !== id));
+  if (problem) {
+    showToast(`No puedes eliminar esta operacion porque otras dependen de ella. ${problem}`, 'error');
+    return;
+  }
+  const linked = trade.accountId
+    ? '\n\nTambien se eliminara el movimiento ligado a tu cuenta, asi que su saldo se ajusta.'
+    : '';
+  if (!confirm(`¿Eliminar esta ${trade.side === 'buy' ? 'compra' : 'venta'} de ${trade.ticker}?${linked}`)) return;
+
+  try {
+    await deleteDocById(state.uid, COLLECTION, id);
+    if (trade.tradeKey) {
+      const txs = await readDocs(state.uid, 'transactions');
+      await Promise.all(txs.filter(t => t.tradeKey === trade.tradeKey).map(t => deleteDocById(state.uid, 'transactions', t.id)));
+    }
+    showToast('Operacion eliminada', 'success');
+    await loadData();
+    renderAll();
+    notifyDataChanged();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function prefillTrade(ticker) {
+  const t = state.trades.find(x => x.ticker === ticker);
+  $('inv-ticker').value = ticker;
+  if (t) {
+    $('inv-currency').value = t.currency;
+    updateFxVisibility();
+  }
+  $('inv-price').value = '';
+  $('inv-shares').value = '';
+  $('inv-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  lookupTicker();
+  $('inv-shares').focus();
+}
+
+function promptManualPrice(ticker) {
+  const current = getManualPrices()[ticker];
+  const raw = prompt(`Precio manual de ${ticker} (en su moneda de cotizacion).\nSe usa solo cuando no hay cotizacion en vivo. Deja vacio para quitarlo.`, current ?? '');
+  if (raw === null) return;
+  const v = parseFloat(raw);
+  setManualPrice(ticker, raw.trim() === '' ? null : v);
+  if (raw.trim() !== '' && !(v > 0)) { showToast('Precio invalido', 'error'); return; }
+  renderAll();
+  notifyDataChanged();
+}
+
+// ------------------------------------------------------------
+// Inicializacion
+// ------------------------------------------------------------
+
+/** Recarga datos y vuelve a dibujar (se llama cuando cambian cuentas/movimientos). */
+export async function refreshInvestmentsView(uid) {
+  if (!state.uid) return;
+  await loadData();
+  renderAll();
+}
+
+export async function setupInvestmentsSection(uid) {
+  const section = $('section-investments');
+  if (!section) return;
+  state.uid = uid;
+
+  $('inv-date').value = todayISO();
+  updateFxVisibility();
+
+  $('inv-form').addEventListener('submit', submitTrade);
+  $('inv-ticker').addEventListener('change', lookupTicker);
+  $('inv-currency').addEventListener('change', () => { $('inv-fx').value = ''; updateFxVisibility(); updateTotalPreview(); });
+  ['inv-shares', 'inv-price', 'inv-fees', 'inv-fx', 'inv-side'].forEach(id => $(id).addEventListener('input', updateTotalPreview));
+  $('inv-refresh-btn').addEventListener('click', () => refreshPrices({ force: true }));
+
+  // Delegacion de eventos para botones generados dinamicamente
+  section.addEventListener('click', e => {
+    const periodBtn = e.target.closest('[data-inv-period]');
+    if (periodBtn) {
+      state.period = periodBtn.dataset.invPeriod;
+      renderPeriod();
+      return;
+    }
+    const btn = e.target.closest('[data-inv-action]');
+    if (!btn) return;
+    const { invAction, ticker, id } = btn.dataset;
+    if (invAction === 'delete') deleteTrade(id);
+    else if (invAction === 'trade') prefillTrade(ticker);
+    else if (invAction === 'manual') promptManualPrice(ticker);
+  });
+
+  // Actualizar al entrar a la seccion si los precios estan viejos
+  document.addEventListener('finanzas:navigate', e => {
+    if (e.detail === 'investments' && Date.now() - state.lastRefresh > AUTO_REFRESH_MS) refreshPrices({ silent: true });
+  });
+
+  // Auto-actualizacion mientras la seccion esta visible
+  clearInterval(state.timer);
+  state.timer = setInterval(() => {
+    if (document.hidden || !section.classList.contains('active')) return;
+    if (Date.now() - state.lastRefresh >= AUTO_REFRESH_MS) refreshPrices({ silent: true });
+    else renderStatus();
+  }, 15 * 1000);
+
+  await loadData();
+  renderAll();
+  refreshPrices({ silent: true });
+}

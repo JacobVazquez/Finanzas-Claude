@@ -6,7 +6,7 @@ import { getGoals } from './goals.js';
 import { getDebts } from './debts.js';
 import { formatMXN, fromCents, showToast, todayISO } from './utils.js';
 
-const COLLECTIONS = ['accounts', 'transactions', 'expenseCategories', 'incomeTypes', 'goals', 'debts', 'budgets'];
+const COLLECTIONS = ['accounts', 'transactions', 'expenseCategories', 'incomeTypes', 'goals', 'debts', 'budgets', 'stockTrades'];
 
 /**
  * Exporta todos los datos del usuario como JSON descargable
@@ -52,7 +52,9 @@ export async function exportCSV(uid, startDate, endDate) {
       transfer_out: 'Transferencia salida',
       transfer_in: 'Transferencia entrada',
       debt_payment: 'Pago de deuda',
-      goal_contribution: 'Aportacion a meta'
+      goal_contribution: 'Aportacion a meta',
+      investment_buy: 'Compra de inversion',
+      investment_sell: 'Venta de inversion'
     };
 
     const headers = ['Fecha', 'Tipo', 'Cuenta', 'Categoria / Tipo de Ingreso', 'Descripcion', 'Monto (MXN)', 'Monto (centavos)'];

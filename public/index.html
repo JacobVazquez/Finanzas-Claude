@@ -107,6 +107,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         <span>Deudas</span>
       </a>
+      <a href="#" class="nav-item" data-nav="investments">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+        <span>Inversiones</span>
+      </a>
       <a href="#" class="nav-item" data-nav="export">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span>Exportar</span>
@@ -198,6 +202,14 @@
           <div class="kpi-info">
             <span class="kpi-label">Patrimonio Neto</span>
             <span class="kpi-value" id="kpi-net-worth">$0.00</span>
+          </div>
+        </div>
+        <div id="kpi-investments-card" class="kpi-card kpi-investments" style="display:none">
+          <div class="kpi-icon">📈</div>
+          <div class="kpi-info">
+            <span class="kpi-label">Inversiones</span>
+            <span class="kpi-value" id="kpi-investments">$0.00</span>
+            <span class="kpi-sub" id="kpi-investments-sub"></span>
           </div>
         </div>
       </div>
@@ -468,6 +480,8 @@
               <option value="transfer_out">Transferencias</option>
               <option value="debt_payment">Pagos de deuda</option>
               <option value="goal_contribution">Aportaciones</option>
+              <option value="investment_buy">Compras de inversion</option>
+              <option value="investment_sell">Ventas de inversion</option>
             </select>
             <button id="apply-tx-filters" class="btn btn-sm btn-primary">Filtrar</button>
           </div>
@@ -652,6 +666,108 @@
       </div>
     </section>
 
+    <!-- ========== INVESTMENTS ========== -->
+    <section id="section-investments" class="section">
+      <div class="section-header inv-header">
+        <h2>Inversiones</h2>
+        <div class="inv-header-actions">
+          <span id="inv-updated" class="text-muted inv-small">Precios: sin actualizar</span>
+          <button id="inv-refresh-btn" class="btn btn-outline btn-sm" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            Actualizar precios
+          </button>
+        </div>
+      </div>
+
+      <!-- Saldo actual y tendencia -->
+      <div id="inv-summary"></div>
+
+      <!-- Portafolio (ancho completo para ver ganancia y tendencia de cada activo) -->
+      <div class="card">
+        <h3 class="card-title">Mi portafolio</h3>
+        <div id="inv-holdings"></div>
+      </div>
+
+      <!-- Analisis alza / baja -->
+      <div class="card">
+        <div class="card-header-flex">
+          <h3 class="card-title">¿Vamos al alza o a la baja?</h3>
+          <div id="inv-period-btns" class="dashboard-filters"></div>
+        </div>
+        <div id="inv-period-summary"></div>
+        <div class="inv-analysis-grid">
+          <div class="inv-chart-wrap"><canvas id="inv-chart-line"></canvas></div>
+          <div class="inv-chart-wrap inv-chart-small"><canvas id="inv-chart-alloc"></canvas></div>
+        </div>
+        <div id="inv-impact"></div>
+      </div>
+
+      <!-- Registrar operacion -->
+      <div class="card">
+          <h3 class="card-title">Registrar operacion</h3>
+          <form id="inv-form" class="inv-form-grid" autocomplete="off">
+            <div class="form-group">
+              <label for="inv-side">Operacion</label>
+              <select id="inv-side">
+                <option value="buy">Compra</option>
+                <option value="sell">Venta</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="inv-ticker">Ticker</label>
+              <input type="text" id="inv-ticker" placeholder="ej. AAPL, VOO, WALMEX.MX" maxlength="15" required />
+              <small id="inv-ticker-hint" class="inv-hint">Para acciones de la BMV agrega .MX (ej. AMXL.MX). Para NYSE/NASDAQ solo el ticker.</small>
+            </div>
+            <div class="form-group">
+              <label for="inv-currency">Moneda de cotizacion</label>
+              <select id="inv-currency">
+                <option value="MXN">MXN - Peso mexicano</option>
+                <option value="USD">USD - Dolar americano</option>
+                <option value="EUR">EUR - Euro</option>
+                <option value="GBP">GBP - Libra esterlina</option>
+                <option value="CAD">CAD - Dolar canadiense</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="inv-shares">Cantidad de acciones</label>
+              <input type="number" id="inv-shares" placeholder="0" min="0.00000001" step="any" required />
+              <small class="inv-hint">Acepta fracciones (ej. 0.25).</small>
+            </div>
+            <div class="form-group">
+              <label for="inv-price">Precio por accion</label>
+              <input type="number" id="inv-price" placeholder="0.00" min="0.0001" step="any" required />
+            </div>
+            <div class="form-group" id="inv-fx-group" style="display:none">
+              <label for="inv-fx">Tipo de cambio (MXN por 1 unidad)</label>
+              <input type="number" id="inv-fx" value="1" min="0.0001" step="any" />
+            </div>
+            <div class="form-group">
+              <label for="inv-fees">Comision (opcional, en la moneda de cotizacion)</label>
+              <input type="number" id="inv-fees" placeholder="0.00" min="0" step="any" />
+            </div>
+            <div class="form-group">
+              <label for="inv-date">Fecha</label>
+              <input type="date" id="inv-date" required />
+            </div>
+            <div class="form-group">
+              <label for="inv-account">Cuenta (opcional)</label>
+              <select id="inv-account"></select>
+              <small class="inv-hint">Si eliges una cuenta, la compra se descuenta de su saldo (y la venta se abona).</small>
+            </div>
+            <div class="inv-form-submit">
+              <p id="inv-total-preview" class="inv-total-preview"></p>
+              <button type="submit" class="btn btn-primary">Registrar operacion</button>
+            </div>
+          </form>
+        </div>
+
+      <!-- Historial -->
+      <div class="card">
+          <h3 class="card-title">Historial de operaciones</h3>
+          <div id="inv-history"></div>
+        </div>
+    </section>
+
     <!-- ========== EXPORT ========== -->
     <section id="section-export" class="section">
       <div class="section-header">
@@ -663,7 +779,7 @@
         <div class="card export-card">
           <div class="export-icon">📦</div>
           <h3>Respaldo Completo (JSON)</h3>
-          <p>Exporta todos tus datos: cuentas, movimientos, categorias, metas y deudas en formato JSON.</p>
+          <p>Exporta todos tus datos: cuentas, movimientos, categorias, metas, deudas e inversiones en formato JSON.</p>
           <button id="btn-export-json" class="btn btn-primary">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             Descargar JSON

@@ -28,6 +28,9 @@ Aplicación web de finanzas personales construida con HTML, CSS y JavaScript van
 │   ├── budgets.js          # Presupuestos mensuales por categoría
 │   ├── goals.js            # Metas de ahorro
 │   ├── debts.js            # Deudas
+│   ├── investments.js      # Inversiones: portafolio tipo broker (UI + Firestore)
+│   ├── portfolio.js        # Calculos puros del portafolio (costo promedio, P/L, periodos)
+│   ├── market-data.js      # Cotizaciones (Yahoo Finance) y tipo de cambio, con cache
 │   ├── dashboard.js        # KPIs y resumen
 │   ├── charts.js           # Gráficas Chart.js
 │   ├── import-export.js    # Exportar/importar datos
@@ -37,6 +40,19 @@ Aplicación web de finanzas personales construida con HTML, CSS y JavaScript van
 ├── .firebaserc.example     # Ejemplo de vinculación de proyecto
 └── README.md
 ```
+
+## Módulo de Inversiones
+
+Seccion **Inversiones** del menu. Permite registrar compras y ventas de acciones/ETFs y funciona como el tablero de un broker:
+
+- **Saldo actual** del portafolio, **inversion inicial** (costo), ganancia/perdida y rendimiento realizado.
+- Senal **al alza / a la baja** por activo y para todo el portafolio, comparando el valor actual contra lo que invertiste.
+- **Analisis por periodo** (1D, 1S, 1M, 3M, 6M, YTD, 1A): cuanto afecto el movimiento de precios y del tipo de cambio a tu inversion.
+- Acciones de la BMV: agrega `.MX` al ticker (ej. `WALMEX.MX`). NYSE/NASDAQ: solo el ticker. Soporta MXN, USD, EUR, GBP y CAD (se convierte a MXN).
+- Opcional: ligar la operacion a una cuenta para descontar/abonar su saldo.
+- Las inversiones suman al **Patrimonio neto** del dashboard y se incluyen en el respaldo JSON.
+
+Los precios vienen del endpoint publico de Yahoo Finance (pueden tener ~15 min de retraso). Si no hay conexion o el servicio falla, la app usa el ultimo precio guardado; tambien puedes capturar un precio manual con el boton ✎. Las operaciones se guardan en `users/{uid}/stockTrades` (cubierto por las reglas actuales de `firestore.rules`).
 
 ## Configuración Paso a Paso
 

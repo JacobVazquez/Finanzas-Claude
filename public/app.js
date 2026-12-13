@@ -8,13 +8,14 @@ import { setupBudgetsSection } from './budgets.js';
 import { setupGoalsSection } from './goals.js';
 import { setupDebtsSection } from './debts.js';
 import { setupImportExport } from './import-export.js';
+import { setupInvestmentsSection } from './investments.js';
 import { showToast } from './utils.js';
 
 // ============================================================
 // Navigation
 // ============================================================
 
-const sections = ['dashboard', 'budgets', 'accounts', 'transactions', 'categories', 'goals', 'debts', 'export'];
+const sections = ['dashboard', 'budgets', 'accounts', 'transactions', 'categories', 'goals', 'debts', 'investments', 'export'];
 
 function setSidebarOpen(open) {
   const sidebar = document.getElementById('sidebar');
@@ -36,6 +37,9 @@ function navigateTo(sectionId) {
 
   // Store current section
   sessionStorage.setItem('currentSection', sectionId);
+
+  // Avisa a los modulos que necesiten reaccionar (ej. Inversiones actualiza precios)
+  document.dispatchEvent(new CustomEvent('finanzas:navigate', { detail: sectionId }));
 }
 
 // ============================================================
@@ -76,12 +80,13 @@ let dataChangeHandler = null;
  * (dashboard, presupuestos, cuentas, metas, deudas)
  */
 async function refreshAllDerivedViews(uid) {
-  const [{ refreshDashboard }, { refreshBudgetsView }, { renderAccountsList }, { renderGoalsList }, { renderDebtsList }] = await Promise.all([
+  const [{ refreshDashboard }, { refreshBudgetsView }, { renderAccountsList }, { renderGoalsList }, { renderDebtsList }, { refreshInvestmentsView }] = await Promise.all([
     import('./dashboard.js'),
     import('./budgets.js'),
     import('./accounts.js'),
     import('./goals.js'),
-    import('./debts.js')
+    import('./debts.js'),
+    import('./investments.js')
   ]);
 
   await Promise.all([
@@ -89,9 +94,12 @@ async function refreshAllDerivedViews(uid) {
     refreshBudgetsView(uid),
     renderAccountsList(uid),
     renderGoalsList(uid),
-    renderDebtsList(uid)
+    renderDebtsList(uid),
+    refreshInvestmentsView(uid)
   ]);
 }
+
+let quotesHandler = null;
 
 function registerDataChangeListener(uid) {
   if (dataChangeHandler) {
@@ -99,6 +107,16 @@ function registerDataChangeListener(uid) {
   }
   dataChangeHandler = () => refreshAllDerivedViews(uid);
   document.addEventListener('finanzas:data-changed', dataChangeHandler);
+
+  // Cuando llegan precios nuevos solo se refresca el dashboard (patrimonio e inversiones)
+  if (quotesHandler) {
+    document.removeEventListener('finanzas:quotes-updated', quotesHandler);
+  }
+  quotesHandler = async () => {
+    const { refreshDashboard } = await import('./dashboard.js');
+    refreshDashboard(uid);
+  };
+  document.addEventListener('finanzas:quotes-updated', quotesHandler);
 }
 
 // ============================================================
@@ -128,6 +146,7 @@ async function initApp(user) {
     await setupCategoriesSection(user.uid);
     await setupBudgetsSection(user.uid);
     setupImportExport(user.uid);
+    await setupInvestmentsSection(user.uid);
     registerDataChangeListener(user.uid);
 
     // Navigate to stored section or dashboard

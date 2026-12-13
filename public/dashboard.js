@@ -28,16 +28,27 @@ export async function calculateKPIs(uid, startDate, endDate) {
 
   // Net worth: sum of all account balances
   const balances = await Promise.all(accounts.map(a => calculateAccountBalance(uid, a.id)));
-  const netWorth = balances.reduce((sum, b) => sum + b, 0);
+  let netWorth = balances.reduce((sum, b) => sum + b, 0);
 
-  return { totalIncome, totalExpenses, balance, savingsRate, netWorth };
+  // Inversiones: se suma su valor de mercado al patrimonio (con las ultimas
+  // cotizaciones guardadas; si algo falla el dashboard sigue funcionando).
+  let investments = null;
+  try {
+    const { getPortfolioSummary } = await import('./investments.js');
+    investments = await getPortfolioSummary(uid);
+    if (investments) netWorth += Math.round(investments.valueMXN * 100);
+  } catch (err) {
+    console.warn('No se pudo calcular el valor de las inversiones:', err);
+  }
+
+  return { totalIncome, totalExpenses, balance, savingsRate, netWorth, investments };
 }
 
 /**
  * Renderiza las tarjetas KPI
  */
 export function renderKPICards(data) {
-  const { totalIncome, totalExpenses, balance, savingsRate, netWorth } = data;
+  const { totalIncome, totalExpenses, balance, savingsRate, netWorth, investments } = data;
 
   const setEl = (id, html) => {
     const el = document.getElementById(id);
@@ -49,6 +60,26 @@ export function renderKPICards(data) {
   setEl('kpi-balance', formatMXN(balance));
   setEl('kpi-savings-rate', `${savingsRate}%`);
   setEl('kpi-net-worth', formatMXN(netWorth));
+
+  // Tarjeta de inversiones (solo si hay posiciones abiertas)
+  const invCard = document.getElementById('kpi-investments-card');
+  if (invCard) {
+    invCard.style.display = investments ? '' : 'none';
+    if (investments) {
+      const pl = investments.unrealizedMXN;
+      const arrow = investments.signal === 'up' ? '▲' : investments.signal === 'down' ? '▼' : '■';
+      const sign = pl > 0 ? '+' : pl < 0 ? '-' : '';
+      setEl('kpi-investments', formatMXN(Math.round(investments.valueMXN * 100)));
+      setEl('kpi-investments-sub', `${arrow} ${sign}${formatMXN(Math.abs(Math.round(pl * 100)))} (${(investments.unrealizedPct * 100).toFixed(2)}%)`);
+      const sub = document.getElementById('kpi-investments-sub');
+      if (sub) {
+        sub.classList.toggle('text-success', pl > 0);
+        sub.classList.toggle('text-danger', pl < 0);
+      }
+      invCard.classList.toggle('kpi-positive', pl >= 0);
+      invCard.classList.toggle('kpi-negative', pl < 0);
+    }
+  }
 
   // Color coding
   const balanceCard = document.getElementById('kpi-balance-card');
@@ -80,7 +111,7 @@ export async function renderRecentTransactions(uid, limit = 8) {
   container.innerHTML = `
     <div class="recent-tx-list">
       ${recent.map(t => {
-        const isPositive = t.type === 'income' || t.type === 'transfer_in';
+        const isPositive = t.type === 'income' || t.type === 'transfer_in' || t.type === 'investment_sell';
         return `
           <div class="recent-tx-item">
             <div class="recent-tx-icon tx-icon-${t.type}">
@@ -110,7 +141,9 @@ function txIcon(type) {
     transfer_out: '➡️',
     transfer_in: '⬅️',
     debt_payment: '💸',
-    goal_contribution: '🎯'
+    goal_contribution: '🎯',
+    investment_buy: '📈',
+    investment_sell: '📉'
   };
   return icons[type] || '💰';
 }

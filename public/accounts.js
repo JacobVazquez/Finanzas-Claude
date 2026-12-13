@@ -77,6 +77,8 @@ export async function calculateAccountBalance(uid, accountId) {
       else if (t.type === 'transfer_in') balance += t.amount;
       else if (t.type === 'debt_payment') balance -= t.amount;
       else if (t.type === 'goal_contribution') balance -= t.amount;
+      else if (t.type === 'investment_buy') balance -= t.amount;
+      else if (t.type === 'investment_sell') balance += t.amount;
     }
     if (t.fromAccountId === accountId && t.type === 'transfer_out') {
       // already counted above via accountId
@@ -105,7 +107,29 @@ export async function renderAccountCards(uid) {
   }
 
   const balances = await Promise.all(accounts.map(a => calculateAccountBalance(uid, a.id).then(b => ({ ...a, balance: b }))));
-  const totalNet = balances.reduce((sum, a) => sum + a.balance, 0);
+  let totalNet = balances.reduce((sum, a) => sum + a.balance, 0);
+
+  // Inversiones (valor de mercado segun las ultimas cotizaciones guardadas)
+  let investmentsCard = '';
+  try {
+    const { getPortfolioSummary } = await import('./investments.js');
+    const inv = await getPortfolioSummary(uid);
+    if (inv) {
+      const cents = Math.round(inv.valueMXN * 100);
+      totalNet += cents;
+      investmentsCard = `
+        <div class="account-card">
+          <div class="account-card-header">
+            <span class="account-icon">📈</span>
+            <span class="account-type-label">Portafolio</span>
+          </div>
+          <div class="account-name">Inversiones</div>
+          <div class="account-balance">${formatMXN(cents)}</div>
+        </div>`;
+    }
+  } catch (err) {
+    console.warn('No se pudo incluir el portafolio:', err);
+  }
 
   container.innerHTML = `
     <div class="account-cards-grid">
@@ -119,6 +143,7 @@ export async function renderAccountCards(uid) {
           <div class="account-balance ${a.balance < 0 ? 'negative' : ''}">${formatMXN(a.balance)}</div>
         </div>
       `).join('')}
+      ${investmentsCard}
       <div class="account-card account-total">
         <div class="account-card-header">
           <span class="account-icon">💼</span>

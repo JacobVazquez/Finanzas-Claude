@@ -1343,3 +1343,82 @@ textarea { resize: vertical; min-height: 60px; }
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================
+   Inversiones
+   ============================================================ */
+.inv-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.inv-header-actions { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.inv-small { font-size: 0.75rem; }
+.inv-hint { display: block; margin-top: 0.3rem; font-size: 0.75rem; color: var(--text-muted); line-height: 1.4; }
+.inv-total-preview { font-size: 0.85rem; font-weight: 600; color: var(--text); margin: 0 0 0.75rem; min-height: 1.2em; }
+
+.kpi-card.kpi-investments { border-left: 4px solid var(--info); }
+.kpi-sub { display: block; font-size: 0.78rem; font-weight: 600; color: var(--text-muted); margin-top: 0.15rem; }
+
+.inv-hero {
+  display: flex; align-items: stretch; justify-content: space-between; gap: 1.5rem; flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--border); border-left: 6px solid var(--text-muted);
+  border-radius: var(--radius); padding: 1.25rem 1.5rem; box-shadow: var(--shadow-sm); margin-bottom: 1.25rem;
+}
+.inv-hero-up { border-left-color: var(--success); background: linear-gradient(90deg, rgba(16,185,129,0.07), var(--surface) 55%); }
+.inv-hero-down { border-left-color: var(--danger); background: linear-gradient(90deg, rgba(239,68,68,0.07), var(--surface) 55%); }
+.inv-hero-main, .inv-hero-side { display: flex; flex-direction: column; gap: 0.2rem; }
+.inv-hero-side { text-align: right; justify-content: center; }
+.inv-hero-label { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.inv-hero-value { font-size: 2.1rem; font-weight: 700; line-height: 1.15; word-break: break-word; }
+.inv-hero-day { font-size: 1.4rem; font-weight: 700; }
+.inv-hero-signal { font-size: 0.95rem; font-weight: 600; }
+.inv-hero-note { font-size: 0.78rem; color: var(--warning); }
+.inv-kpis { margin-bottom: 1.25rem; }
+
+.inv-table .inv-actions { white-space: nowrap; text-align: right; }
+.inv-table .inv-actions .btn { margin-left: 0.25rem; }
+.inv-table tfoot td { border-top: 2px solid var(--border); background: var(--surface-2); }
+.inv-table td { vertical-align: top; }
+
+.inv-period-box {
+  display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 1rem;
+  padding: 0.9rem 1.1rem; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  border-left: 5px solid var(--text-muted); background: var(--surface-2); font-size: 0.9rem;
+}
+.inv-period-title { font-weight: 700; font-size: 1rem; }
+
+.inv-analysis-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 1.25rem; margin-bottom: 1rem; }
+.inv-chart-wrap { position: relative; height: 280px; }
+.inv-chart-small { height: 280px; }
+
+.badge-investment_buy { background: #DBEAFE; color: #1E40AF; }
+.badge-investment_sell { background: #FEF3C7; color: #92400E; }
+
+@media (max-width: 768px) {
+  .inv-hero { padding: 1rem; }
+  .inv-hero-value { font-size: 1.7rem; }
+  .inv-hero-side { text-align: left; }
+  .inv-analysis-grid { grid-template-columns: 1fr; }
+  .inv-chart-wrap, .inv-chart-small { height: 240px; }
+}
+
+/* Evita que tablas anchas ensanchen la pagina en pantallas chicas:
+   las tablas se desplazan dentro de su tarjeta (.table-responsive). */
+#section-investments,
+#section-investments .two-col-layout > *,
+#section-investments .card,
+#section-investments .inv-hero-main,
+#section-investments .inv-analysis-grid > * { min-width: 0; }
+#section-investments .table-responsive { max-width: 100%; }
+
+/* El contenedor principal es un item flex: sin esto se estira al ancho de la
+   tabla mas ancha en vez de dejar que la tabla se desplace dentro de su tarjeta. */
+.main-content { min-width: 0; }
+.inv-nowrap { white-space: nowrap; }
+
+/* Formulario de operaciones en varias columnas (se apila solo en pantallas chicas) */
+.inv-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0 1.25rem; align-items: start; }
+.inv-form-submit { grid-column: 1 / -1; display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; }
+.inv-form-submit .inv-total-preview { margin: 0; }
+
+/* Tabla del portafolio mas compacta para que quepan todas las columnas */
+.inv-table th, .inv-table td { padding: 0.65rem 0.7rem; }
+.inv-table .inv-actions { width: 1%; }
+.inv-table .inv-actions .btn { padding: 0.3rem 0.55rem; }
