@@ -462,7 +462,16 @@ function renderAccountSelect() {
   if (state.accounts.some(a => a.id === prev)) sel.value = prev;
 }
 
+function updateCurrencyLabels() {
+  const cur = $('inv-currency').value;
+  const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+  set('inv-price-cur', `(${cur})`);
+  set('inv-fees-cur', `(${cur})`);
+  set('inv-fx-cur', `(MXN por 1 ${cur})`);
+}
+
 function updateFxVisibility() {
+  updateCurrencyLabels();
   const cur = $('inv-currency').value;
   const group = $('inv-fx-group');
   if (group) group.style.display = cur === 'MXN' ? 'none' : '';
