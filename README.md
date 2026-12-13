@@ -191,3 +191,4 @@ Abre `http://localhost:5000` en tu navegador.
 ## Licencia
 
 MIT — Úsala, modifícala y compártela libremente.
+- Si olvidaste ligar una operacion a una cuenta, en el historial de Inversiones la columna Cuenta es un selector: puedes ligarla, cambiarla o quitarla despues, y el saldo de la cuenta se ajusta.

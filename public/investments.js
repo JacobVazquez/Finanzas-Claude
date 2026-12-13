@@ -10,7 +10,7 @@
 // necesitan mas decimales. Los movimientos de cuenta si van en centavos MXN,
 // como el resto de la app.
 
-import { createDoc, readDocs, deleteDocById } from './firestore.js';
+import { createDoc, readDocs, updateDocById, deleteDocById } from './firestore.js';
 import { formatMXN, formatDate, showToast, validateAmount, validateDate, todayISO, notifyDataChanged, generateId } from './utils.js';
 import { getAccounts } from './accounts.js';
 import { computeSnapshot, validateTrades, periodAnalysis, valueSeries, sortTrades, closePointOn, PERIODS } from './portfolio.js';
@@ -398,7 +398,13 @@ function renderHistory() {
               <td class="text-right font-mono">${fmtShares(t.shares)}</td>
               <td class="text-right font-mono">${fmtNative(t.price, t.currency)}${t.currency !== 'MXN' ? `<br><span class="text-muted inv-small">TC ${t.fxRate.toFixed(4)}</span>` : ''}${t.fees ? `<br><span class="text-muted inv-small">com. ${fmtNative(t.fees, t.currency)}</span>` : ''}</td>
               <td class="text-right font-mono">${fmt(tradeTotalMXN(t))}</td>
-              <td class="text-muted">${esc(accountMap[t.accountId] || (t.accountId ? '-' : 'Sin cuenta'))}</td>
+              <td>
+                <select class="inv-acc-select" data-inv-assign="${esc(t.id)}" aria-label="Cuenta de la operacion">
+                  <option value="">Sin cuenta</option>
+                  ${t.accountId && !accountMap[t.accountId] ? '<option value="__missing" selected disabled>Cuenta no disponible</option>' : ''}
+                  ${state.accounts.map(a => `<option value="${esc(a.id)}" ${a.id === t.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+                </select>
+              </td>
               <td><button class="btn btn-sm btn-danger" data-inv-action="delete" data-id="${esc(t.id)}">Eliminar</button></td>
             </tr>`).join('')}
         </tbody>
@@ -686,6 +692,57 @@ async function submitTrade(e) {
   }
 }
 
+/**
+ * Liga una operacion a una cuenta (o la cambia / la quita) despues de registrarla.
+ * Crea el movimiento que descuenta (compra) o abona (venta) el saldo de la cuenta.
+ * Orden pensado para no perder datos: primero se crea lo nuevo, luego se actualiza
+ * la operacion y al final se borra lo anterior; si algo falla queda un duplicado
+ * visible en Movimientos (que se puede borrar), nunca un faltante.
+ */
+async function assignAccount(tradeId, newAccountId) {
+  const trade = state.trades.find(t => t.id === tradeId);
+  if (!trade) return;
+  newAccountId = newAccountId || null;
+  if ((trade.accountId || null) === newAccountId) return;
+
+  const total = tradeTotalMXN(trade);
+  const nameOf = id => state.accounts.find(a => a.id === id)?.name || 'la cuenta anterior';
+  const what = `${trade.side === 'buy' ? 'compra' : 'venta'} de ${fmtShares(trade.shares)} ${trade.ticker} (${shortDate(trade.date)})`;
+
+  let msg;
+  if (newAccountId && trade.accountId) msg = `¿Mover esta ${what} de "${nameOf(trade.accountId)}" a "${nameOf(newAccountId)}"?\n\nSe ajustan los saldos de ambas cuentas por ${fmt(total)}.`;
+  else if (newAccountId) msg = `¿Ligar esta ${what} a "${nameOf(newAccountId)}"?\n\n${trade.side === 'buy' ? `Se descontaran ${fmt(total)} de su saldo.` : `Se abonaran ${fmt(total)} a su saldo.`}`;
+  else msg = `¿Quitar la cuenta de esta ${what}?\n\nSe revierte el movimiento: ${trade.side === 'buy' ? `se devuelven ${fmt(total)} a` : `se descuentan ${fmt(total)} de`} "${nameOf(trade.accountId)}".`;
+
+  if (!confirm(msg)) { renderHistory(); return; }
+
+  try {
+    const tradeKey = trade.tradeKey || generateId();
+    const oldTxs = (await readDocs(state.uid, 'transactions')).filter(t => t.tradeKey === tradeKey);
+
+    if (newAccountId) {
+      await createDoc(state.uid, 'transactions', {
+        type: trade.side === 'buy' ? 'investment_buy' : 'investment_sell',
+        accountId: newAccountId,
+        amount: Math.round(total * 100),
+        date: trade.date,
+        description: `${trade.side === 'buy' ? 'Compra' : 'Venta'} ${fmtShares(trade.shares)} ${trade.ticker} @ ${fmtNative(trade.price, trade.currency)}`,
+        tradeKey
+      });
+    }
+    await updateDocById(state.uid, COLLECTION, tradeId, { accountId: newAccountId, tradeKey });
+    await Promise.all(oldTxs.map(t => deleteDocById(state.uid, 'transactions', t.id)));
+
+    showToast(newAccountId ? `Operacion ligada a "${nameOf(newAccountId)}"` : 'Cuenta quitada de la operacion', 'success');
+    await loadData();
+    renderAll();
+    notifyDataChanged();
+  } catch (err) {
+    showToast(err.message, 'error');
+    renderHistory();
+  }
+}
+
 async function deleteTrade(id) {
   const trade = state.trades.find(t => t.id === id);
   if (!trade) return;
@@ -789,6 +846,12 @@ export async function setupInvestmentsSection(uid) {
     if (invAction === 'delete') deleteTrade(id);
     else if (invAction === 'trade') prefillTrade(ticker);
     else if (invAction === 'manual') promptManualPrice(ticker);
+  });
+
+  // Cambiar la cuenta de una operacion desde el historial
+  section.addEventListener('change', e => {
+    const sel = e.target.closest('[data-inv-assign]');
+    if (sel) assignAccount(sel.dataset.invAssign, sel.value);
   });
 
   // Actualizar al entrar a la seccion si los precios estan viejos
