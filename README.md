@@ -49,6 +49,7 @@ Seccion **Inversiones** del menu. Permite registrar compras y ventas de acciones
 - Senal **al alza / a la baja** por activo y para todo el portafolio, comparando el valor actual contra lo que invertiste.
 - **Analisis por periodo** (1D, 1S, 1M, 3M, 6M, YTD, 1A): cuanto afecto el movimiento de precios y del tipo de cambio a tu inversion.
 - Acciones de la BMV: agrega `.MX` al ticker (ej. `WALMEX.MX`). NYSE/NASDAQ: solo el ticker. Soporta MXN, USD, EUR, GBP y CAD (se convierte a MXN).
+- Compras antiguas: al elegir una fecha pasada, el precio y el tipo de cambio se sugieren con el **cierre de ese dia** (hasta ~1 año atras; en fin de semana o feriado, el ultimo dia habil anterior). Es una referencia editable: lo que captures a mano no se sobrescribe.
 - Opcional: ligar la operacion a una cuenta para descontar/abonar su saldo.
 - Las inversiones suman al **Patrimonio neto** del dashboard y se incluyen en el respaldo JSON.
 

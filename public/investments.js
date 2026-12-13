@@ -13,7 +13,7 @@
 import { createDoc, readDocs, deleteDocById } from './firestore.js';
 import { formatMXN, formatDate, showToast, validateAmount, validateDate, todayISO, notifyDataChanged, generateId } from './utils.js';
 import { getAccounts } from './accounts.js';
-import { computeSnapshot, validateTrades, periodAnalysis, valueSeries, sortTrades, PERIODS } from './portfolio.js';
+import { computeSnapshot, validateTrades, periodAnalysis, valueSeries, sortTrades, closePointOn, PERIODS } from './portfolio.js';
 import {
   getCache, getManualPrices, setManualPrice, getQuote, getFx, refreshAll,
   normalizeTicker, TICKER_REGEX, guessCurrency
@@ -31,6 +31,9 @@ const state = {
   lastRefresh: 0,
   timer: null,
   lookupToken: 0,
+  defaultsToken: 0,
+  priceDirty: false,   // el usuario escribio el precio a mano
+  fxDirty: false,      // el usuario escribio el tipo de cambio a mano
   charts: {}
 };
 
@@ -494,6 +497,75 @@ function updateTotalPreview() {
   el.textContent = `Total estimado: ${fmt(total)}${$('inv-currency').value !== 'MXN' ? ` (${fmtNative(total / fx, $('inv-currency').value)})` : ''}`;
 }
 
+function setField(id, value) {
+  $(id).value = value == null ? '' : String(Math.round(value * 10000) / 10000);
+}
+
+/**
+ * Rellena precio y tipo de cambio segun la FECHA de la operacion:
+ *  - hoy: precio actual de mercado
+ *  - fecha pasada: cierre de ese dia (o del ultimo dia habil anterior)
+ *  - sin historial (mas de ~1 año): deja el campo vacio para que lo captures
+ * Nunca pisa un valor que el usuario escribio a mano.
+ */
+async function applyDateDefaults() {
+  const ticker = normalizeTicker($('inv-ticker').value);
+  const date = $('inv-date').value;
+  if (!TICKER_REGEX.test(ticker) || !validateDate(date)) return;
+
+  const token = ++state.defaultsToken;
+  let q = getCache().quotes[ticker];
+  if (!q) { try { q = await getQuote(ticker); } catch { return; } }
+  const cur = $('inv-currency').value;
+  let f = null;
+  if (cur !== 'MXN') {
+    f = getCache().fx[cur];
+    if (!f) { try { f = await getFx(cur); } catch { f = null; } }
+  }
+  if (token !== state.defaultsToken) return;
+
+  const isToday = date >= todayISO();
+  const priceHint = $('inv-price-hint');
+  const fxHint = $('inv-fx-hint');
+
+  // Precio (solo si la moneda elegida coincide con la de la cotizacion)
+  if (state.priceDirty || q.currency !== cur) {
+    priceHint.textContent = '';
+  } else if (isToday) {
+    setField('inv-price', q.price);
+    priceHint.textContent = 'Precio actual de mercado.';
+  } else {
+    const pt = closePointOn(q.h, date);
+    if (pt) {
+      setField('inv-price', pt[1]);
+      priceHint.textContent = `Cierre del ${shortDate(pt[0])}${pt[0] !== date ? ' (ultimo dia habil anterior)' : ''}. Es una referencia: si tu precio real fue distinto, usa el de tu comprobante.`;
+    } else {
+      $('inv-price').value = '';
+      priceHint.textContent = 'No hay historial de esa fecha (solo se guarda cerca de 1 año). Captura el precio de tu comprobante.';
+    }
+  }
+
+  // Tipo de cambio
+  if (cur === 'MXN' || state.fxDirty) {
+    fxHint.textContent = '';
+  } else if (!f) {
+    fxHint.textContent = '';
+  } else if (isToday) {
+    setField('inv-fx', f.rate);
+    fxHint.textContent = 'Tipo de cambio actual.';
+  } else {
+    const pt = closePointOn(f.h, date);
+    if (pt) {
+      setField('inv-fx', pt[1]);
+      fxHint.textContent = `Tipo de cambio del ${shortDate(pt[0])}${pt[0] !== date ? ' (ultimo dia habil anterior)' : ''}. Ajustalo si tu banco uso otro.`;
+    } else {
+      $('inv-fx').value = '';
+      fxHint.textContent = 'No hay historial de esa fecha. Captura el tipo de cambio de tu comprobante.';
+    }
+  }
+  updateTotalPreview();
+}
+
 async function lookupTicker() {
   const input = $('inv-ticker');
   const ticker = normalizeTicker(input.value);
@@ -502,6 +574,9 @@ async function lookupTicker() {
   if (!ticker) { hint.textContent = ''; return; }
   if (!TICKER_REGEX.test(ticker)) { hint.textContent = 'Ticker invalido.'; return; }
 
+  // Nuevo activo: se vuelven a sugerir precio y tipo de cambio
+  state.priceDirty = false;
+  state.fxDirty = false;
   const currencySel = $('inv-currency');
   currencySel.value = guessCurrency(ticker);
   updateFxVisibility();
@@ -519,11 +594,16 @@ async function lookupTicker() {
     $('inv-fx').value = '';
     try { await getFx(q.currency); } catch { /* se usa el TC capturado */ }
     updateFxVisibility();
-    hint.innerHTML = `${esc(q.name)} · precio actual <strong>${esc(fmtNative(q.price, q.currency))}</strong> <a href="#" id="inv-use-price">usar este precio</a>`;
-    if (!$('inv-price').value) $('inv-price').value = String(Math.round(q.price * 10000) / 10000);
-    updateTotalPreview();
+    hint.innerHTML = `${esc(q.name)} · precio actual <strong>${esc(fmtNative(q.price, q.currency))}</strong> <a href="#" id="inv-use-price">usar precio actual</a>`;
+    await applyDateDefaults();
     const link = $('inv-use-price');
-    if (link) link.addEventListener('click', e => { e.preventDefault(); $('inv-price').value = String(Math.round(q.price * 10000) / 10000); updateTotalPreview(); });
+    if (link) link.addEventListener('click', e => {
+      e.preventDefault();
+      setField('inv-price', q.price);
+      state.priceDirty = true;
+      $('inv-price-hint').textContent = '';
+      updateTotalPreview();
+    });
   } catch (err) {
     if (token !== state.lookupToken) return;
     hint.textContent = err.code === 'NOT_FOUND'
@@ -588,6 +668,10 @@ async function submitTrade(e) {
     $('inv-date').value = todayISO();
     $('inv-side').value = side;
     $('inv-ticker-hint').textContent = '';
+    $('inv-price-hint').textContent = '';
+    $('inv-fx-hint').textContent = '';
+    state.priceDirty = false;
+    state.fxDirty = false;
     $('inv-total-preview').textContent = '';
     updateFxVisibility();
 
@@ -638,6 +722,7 @@ function prefillTrade(ticker) {
     updateFxVisibility();
   }
   $('inv-price').value = '';
+  state.priceDirty = false;
   $('inv-shares').value = '';
   $('inv-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
   lookupTicker();
@@ -676,7 +761,17 @@ export async function setupInvestmentsSection(uid) {
 
   $('inv-form').addEventListener('submit', submitTrade);
   $('inv-ticker').addEventListener('change', lookupTicker);
-  $('inv-currency').addEventListener('change', () => { $('inv-fx').value = ''; updateFxVisibility(); updateTotalPreview(); });
+  $('inv-currency').addEventListener('change', () => {
+    $('inv-fx').value = '';
+    state.fxDirty = false;
+    updateFxVisibility();
+    updateTotalPreview();
+    applyDateDefaults();
+  });
+  // Cambiar la fecha vuelve a sugerir el precio/TC de ese dia (si no los capturaste tu)
+  $('inv-date').addEventListener('change', applyDateDefaults);
+  $('inv-price').addEventListener('input', () => { state.priceDirty = true; $('inv-price-hint').textContent = ''; });
+  $('inv-fx').addEventListener('input', () => { state.fxDirty = true; $('inv-fx-hint').textContent = ''; });
   ['inv-shares', 'inv-price', 'inv-fees', 'inv-fx', 'inv-side'].forEach(id => $(id).addEventListener('input', updateTotalPreview));
   $('inv-refresh-btn').addEventListener('click', () => refreshPrices({ force: true }));
 

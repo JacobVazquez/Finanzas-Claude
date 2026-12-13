@@ -117,6 +117,20 @@ export function closeOn(history, date) {
   return ans === -1 ? history[0][1] : history[ans][1];
 }
 
+/**
+ * Cierre vigente en `date` (ultimo dia habil igual o anterior) como [fecha, cierre].
+ * Devuelve null si `date` es anterior al inicio del historial disponible.
+ */
+export function closePointOn(history, date) {
+  if (!history || history.length === 0 || date < history[0][0]) return null;
+  let lo = 0, hi = history.length - 1, ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (history[mid][0] <= date) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return history[ans];
+}
+
 function fxAt(currency, date, fx, fallback) {
   if (!currency || currency === 'MXN') return 1;
   const f = fx?.[currency];
